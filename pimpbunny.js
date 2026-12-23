@@ -389,6 +389,8 @@ async function fetchWithPlaywright(videoUrl, userAgent) {
             args: [
                 '--no-sandbox',
                 '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--disable-gpu',
                 '--disable-blink-features=AutomationControlled',
                 '--disable-infobars',
                 '--window-size=1920,1080'
@@ -410,6 +412,13 @@ async function fetchWithPlaywright(videoUrl, userAgent) {
         ]);
 
         const page = await context.newPage();
+        await page.route('**/*', (route) => {
+            const type = route.request().resourceType();
+            if (type === 'image' || type === 'stylesheet' || type === 'font' || type === 'media') {
+                return route.abort();
+            }
+            return route.continue();
+        });
         await page.addInitScript(() => {
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             window.chrome = { runtime: {} };

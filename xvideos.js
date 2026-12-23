@@ -13,7 +13,7 @@ async function extract(videoUrl, options) {
     try {
         const context = await playwright.chromium.launchPersistentContext(PLAYWRIGHT_USER_DATA_DIR, {
             headless: true,
-            args: ['--no-sandbox'],
+            args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
             userAgent: USER_AGENT
         });
         browser = context;

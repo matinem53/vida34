@@ -13,6 +13,10 @@ const { TaskQueue } = require('./queues');
 const execFilePromise = promisify(execFile);
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+// جلوگیری از کرش کل Worker در خطاهای پیش‌بینی‌نشده
+process.on('uncaughtException', (err) => console.error('⚠️ Uncaught Exception:', err));
+process.on('unhandledRejection', (reason) => console.error('⚠️ Unhandled Rejection:', reason));
+
 // ================= تنظیمات =================
 const CENTRAL_URL = (process.env.CENTRAL_URL || '').replace(/\/+$/, '');
 const WORKER_ID = process.env.WORKER_ID || '';
@@ -21,7 +25,7 @@ const UPLOADER_BOT_TOKEN = process.env.UPLOADER_BOT_TOKEN || '';
 const UPLOADER_API_ROOT = process.env.UPLOADER_API_ROOT || 'http://127.0.0.1:8081';
 const STORAGE_CHANNEL_ID = parseInt(process.env.STORAGE_CHANNEL_ID, 10);
 const UPLOAD_LOCAL_FILE_URI = process.env.UPLOAD_LOCAL_FILE_URI === 'true';
-const DOWNLOAD_CONCURRENCY = parseInt(process.env.DOWNLOAD_CONCURRENCY || '3', 10);
+const DOWNLOAD_CONCURRENCY = parseInt(process.env.DOWNLOAD_CONCURRENCY || '2', 10);
 const TEMP_DIR = process.env.TEMP_DIR || path.join(os.tmpdir(), 'pornhub_bot');
 const PYTHON_BIN = process.env.PYTHON_BIN || 'python3';
 const PB_DOWNLOAD_SCRIPT = path.join(__dirname, 'pb_download.py');
@@ -33,6 +37,18 @@ if (!CENTRAL_URL || !WORKER_ID || !WORKER_SECRET || !UPLOADER_BOT_TOKEN || !STOR
 }
 
 if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
+
+function cleanupTempDirOnBoot() {
+    try {
+        let removed = 0;
+        for (const name of fs.readdirSync(TEMP_DIR)) {
+            if (name.endsWith('_video.mp4') || name.startsWith('thumb_') || name.startsWith('cookies_') || name.startsWith('pb_jar_')) {
+                try { fs.unlinkSync(path.join(TEMP_DIR, name)); removed++; } catch {}
+            }
+        }
+        if (removed > 0) console.log(`🧹 Cleaned ${removed} stale temp files on boot.`);
+    } catch {}
+}
 
 function resolveYtDlpBin() {
     if (process.env.YT_DLP_BIN) return process.env.YT_DLP_BIN;
@@ -47,6 +63,16 @@ const downloadQueue = new TaskQueue('worker_download', {
     concurrency: DOWNLOAD_CONCURRENCY,
     maxQueueSize: 150,
     timeoutMs: 25 * 60 * 1000
+});
+const extractQueue = new TaskQueue('worker_extract', {
+    concurrency: 1, // حداکثر ۱ مرورگر/استخراج هم‌زمان
+    maxQueueSize: 150,
+    timeoutMs: 3 * 60 * 1000
+});
+const uploadQueue = new TaskQueue('worker_upload', {
+    concurrency: 1, // جلوگیری از هم‌زمانی دو آپلود گیگابایتی
+    maxQueueSize: 150,
+    timeoutMs: 15 * 60 * 1000
 });
 
 // ================= ارتباط با سرور مرکزی =================
@@ -117,6 +143,11 @@ function runProcessDownload({ site, url, pageUrl, height, duration, maxDlSize, c
         let exceededMaxSize = false;
         let settled = false;
 
+        const appendStderr = (chunk) => {
+            stderrData += (typeof chunk === 'string' ? chunk : chunk.toString());
+            if (stderrData.length > 8000) stderrData = stderrData.slice(-4000);
+        };
+
         const finishErr = (err) => {
             if (settled) return;
             settled = true;
@@ -165,7 +196,7 @@ function runProcessDownload({ site, url, pageUrl, height, duration, maxDlSize, c
 
         const onFfmpegProgress = (chunk) => {
             const text = chunk.toString();
-            stderrData += text;
+            appendStderr(text);
             const timeMatch = text.match(/time=(\d+):(\d+):(\d+)/);
             if (timeMatch && duration > 0) {
                 const secs = parseInt(timeMatch[1], 10) * 3600 + parseInt(timeMatch[2], 10) * 60 + parseInt(timeMatch[3], 10);
@@ -188,7 +219,7 @@ function runProcessDownload({ site, url, pageUrl, height, duration, maxDlSize, c
                     '-A', USER_AGENT, '-H', `Referer: ${pageUrl}`,
                     '-o', finalPath, url
                 ]);
-                child.stderr.on('data', chunk => { stderrData += chunk.toString(); });
+                child.stderr.on('data', appendStderr);
             }
         } else if (site.downloadEngine === 'direct-media') {
             if (/\.m3u8(\?|$)/i.test(url)) {
@@ -206,7 +237,7 @@ function runProcessDownload({ site, url, pageUrl, height, duration, maxDlSize, c
                 child.stderr.on('data', onFfmpegProgress);
             } else {
                 child = spawn(PYTHON_BIN, [PB_DOWNLOAD_SCRIPT, 'download', url, finalPath, pageUrl, String(maxBytes)]);
-                child.stderr.on('data', chunk => { stderrData += chunk.toString(); });
+                child.stderr.on('data', appendStderr);
             }
         } else if (site.downloadEngine === 'yt-dlp-page') {
             const h = parseInt(height, 10) || 0;
@@ -223,7 +254,7 @@ function runProcessDownload({ site, url, pageUrl, height, duration, maxDlSize, c
 
             child = spawn(YT_DLP_BIN, args);
             child.stdout.on('data', onYtdlpProgress);
-            child.stderr.on('data', chunk => { stderrData += chunk.toString(); });
+            child.stderr.on('data', appendStderr);
         } else {
             const args = [
                 '--ignore-config', '--no-cache-dir', '--newline',
@@ -238,7 +269,7 @@ function runProcessDownload({ site, url, pageUrl, height, duration, maxDlSize, c
 
             child = spawn(YT_DLP_BIN, args);
             child.stdout.on('data', onYtdlpProgress);
-            child.stderr.on('data', chunk => { stderrData += chunk.toString(); });
+            child.stderr.on('data', appendStderr);
         }
 
         child.on('error', finishErr);
@@ -289,9 +320,19 @@ async function processJob(job, workerId, report) {
             if (site.downloadEngine !== 'yt-dlp-page') {
                 report(attempt === 1 ? 'extracting' : 'retrying', 0);
                 const extractOpts = { PLAYWRIGHT_USER_DATA_DIR: workerUserDataDir, TEMP_DIR, USER_AGENT, YT_DLP_BIN };
-                const refreshed = (site.key === 'pornhub')
-                    ? await extractVideoInfoWithPlaywright(job.pageUrl)
-                    : await site.extract(job.pageUrl, extractOpts);
+                let refreshed;
+                try {
+                    refreshed = await extractQueue.enqueue(async () => {
+                        return (site.key === 'pornhub')
+                            ? await extractVideoInfoWithPlaywright(job.pageUrl)
+                            : await site.extract(job.pageUrl, extractOpts);
+                    }).promise;
+                } catch (exErr) {
+                    if (exErr.isNotFound || attempt >= MAX_ATTEMPTS) throw exErr;
+                    console.warn(`[Job ${job.jobId}] extract retry ${attempt + 1}/${MAX_ATTEMPTS}: ${exErr.message}`);
+                    await sleep(2500);
+                    continue;
+                }
 
                 const fmt = pickFormat(refreshed.formats, job.res, job.height);
                 if (!fmt || !fmt.url) {
@@ -386,15 +427,17 @@ async function processJob(job, workerId, report) {
 📥 ${botTag}`.trim();
 
         const videoInput = UPLOAD_LOCAL_FILE_URI ? `file://${finalPath}` : { source: finalPath };
-        const storageMsg = await uploader.sendVideo(STORAGE_CHANNEL_ID, videoInput, {
-            caption,
-            parse_mode: 'HTML',
-            supports_streaming: true,
-            width,
-            height,
-            duration,
-            thumb: fs.existsSync(thumbPath) ? { source: thumbPath } : undefined
-        });
+        const storageMsg = await uploadQueue.enqueue(async () => {
+            return uploader.sendVideo(STORAGE_CHANNEL_ID, videoInput, {
+                caption,
+                parse_mode: 'HTML',
+                supports_streaming: true,
+                width,
+                height,
+                duration,
+                thumb: fs.existsSync(thumbPath) ? { source: thumbPath } : undefined
+            });
+        }).promise;
 
         console.log(`✅ [Job ${job.jobId}] Uploaded msg_id=${storageMsg.message_id} (${fileSizeMB} MB)`);
         return {
@@ -477,8 +520,13 @@ async function pollLoop() {
 }
 
 (async () => {
+    cleanupTempDirOnBoot();
+
     const me = await uploader.getMe();
     console.log(`✅ Uploader Bot connected: @${me.username} (API: ${UPLOADER_API_ROOT})`);
+
+    // آزادسازی فوری تسک‌های نیمه‌کاره در صورت کرش/ری‌استارت قبلی
+    await postCentral('/internal/worker/boot', { workerId: WORKER_ID }, 2).catch(() => {});
 
     // ضربان دوره‌ای تا وقتی همه اسلات‌ها پر هستند هم آنلاین محسوب شود
     setInterval(() => {

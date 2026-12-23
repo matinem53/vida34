@@ -15,6 +15,8 @@ async function extractVideoInfoWithPlaywright(videoUrl) {
             args: [
                 '--no-sandbox',
                 '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--disable-gpu',
                 '--disable-blink-features=AutomationControlled',
                 '--disable-infobars',
                 '--window-size=1920,1080'
@@ -43,13 +45,20 @@ async function extractVideoInfoWithPlaywright(videoUrl) {
         ]);
 
         const page = await context.newPage();
+        await page.route('**/*', (route) => {
+            const type = route.request().resourceType();
+            if (type === 'image' || type === 'stylesheet' || type === 'font' || type === 'media') {
+                return route.abort();
+            }
+            return route.continue();
+        });
         await page.addInitScript(() => {
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             window.chrome = { runtime: {} };
             Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
         });
 
-        await page.goto(videoUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        await page.goto(videoUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
 
         const cookies = await context.cookies();
         const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
@@ -141,7 +150,7 @@ async function extractVideoInfoWithPlaywright(videoUrl) {
 
         return { formats, title: videoTitle, duration: videoDuration, cookieHeader, cookies };
     } finally {
-        if (browser) await browser.close();
+        if (browser) await browser.close().catch(() => {});
     }
 }
 
