@@ -350,7 +350,7 @@ async function fetchWithCurl(videoUrl, tempDir, userAgent) {
         const args = [
             '-sS', '-L', '--compressed',
             '--max-redirs', '5',
-            '--max-time', '20',
+            '--max-time', '30',
             '-A', userAgent,
             '-H', 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
             '-H', 'Accept-Language: en-US,en;q=0.9',
@@ -364,7 +364,7 @@ async function fetchWithCurl(videoUrl, tempDir, userAgent) {
         ];
 
         const { stdout } = await execFilePromise('curl', args, {
-            timeout: 25000,
+            timeout: 35000,
             maxBuffer: 15 * 1024 * 1024
         });
 
@@ -471,7 +471,7 @@ async function getRemoteFileSizeMB(mediaUrl, pageUrl) {
     return 0;
 }
 
-async function normalizeFormats(rawSources, videoUrl, duration, cookieHeader, userAgent) {
+async function normalizeFormats(rawSources, videoUrl, duration, cookieHeader, userAgent, skipSizeProbe = false) {
     const deduped = [];
     const seenHeights = new Set();
     const seenUrls = new Set();
@@ -510,23 +510,28 @@ async function normalizeFormats(rawSources, videoUrl, duration, cookieHeader, us
         });
     }
 
-    // استعلام موازی حجم واقعی فایل‌ها (برای MP4)
-    await Promise.all(deduped.map(async (fmt) => {
-        if (fmt.protocol === 'https') {
-            const exactMB = await getRemoteFileSizeMB(fmt.url, videoUrl, cookieHeader, userAgent);
-            if (exactMB > 0) {
-                fmt.estimatedSizeMB = exactMB;
-                if (duration > 0) {
-                    fmt.bitrate = Math.round((exactMB * 1024 * 1024 * 8) / duration);
+    // استعلام موازی حجم واقعی فایل‌ها (برای MP4) — روی سرور دوم (skipSizeProbe=true) اجرا نمی‌شود
+    if (!skipSizeProbe) {
+        await Promise.all(deduped.map(async (fmt) => {
+            if (fmt.protocol === 'https') {
+                const exactMB = await getRemoteFileSizeMB(fmt.url, videoUrl, cookieHeader, userAgent);
+                if (exactMB > 0) {
+                    fmt.estimatedSizeMB = exactMB;
+                    if (duration > 0) {
+                        fmt.bitrate = Math.round((exactMB * 1024 * 1024 * 8) / duration);
+                    }
                 }
-                return;
             }
-        }
-        // Fallback: تخمین از روی بیت‌ریت داخل v-acctoken
+        }));
+    }
+
+    // Fallback: تخمین از روی بیت‌ریت داخل v-acctoken
+    for (const fmt of deduped) {
+        if (fmt.estimatedSizeMB > 0) continue;
         if (duration > 0 && fmt.bitrate > 0) {
             fmt.estimatedSizeMB = ((fmt.bitrate / 8) * duration) / (1024 * 1024);
         }
-    }));
+    }
 
     deduped.sort((a, b) => b.height - a.height);
     return deduped;
@@ -543,7 +548,8 @@ function makeNotFoundError(message) {
 async function extract(videoUrl, options = {}) {
     const {
         TEMP_DIR,
-        USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
+        USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+        skipSizeProbe = false
     } = options;
 
     let parsed = null;
@@ -604,7 +610,7 @@ async function extract(videoUrl, options = {}) {
         throw new Error('Could not find PimpBunny video sources (OpenPlayer).');
     }
 
-    const formats = await normalizeFormats(parsed.rawSources, videoUrl, parsed.duration, cookieHeader, USER_AGENT);
+    const formats = await normalizeFormats(parsed.rawSources, videoUrl, parsed.duration, cookieHeader, USER_AGENT, skipSizeProbe);
     if (formats.length === 0) {
         throw new Error('No valid PimpBunny video formats found.');
     }

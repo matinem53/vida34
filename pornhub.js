@@ -9,6 +9,11 @@ async function extractVideoInfoWithPlaywright(videoUrl) {
         throw new Error('Unsupported URL type. Only video pages are supported.');
     }
 
+    // 🔥 تایمر ایمنی: قبل از تایم‌اوت ۳ دقیقه‌ای صف، مرورگر را واقعاً می‌بندد تا کروم زامبی باقی نماند
+    const killTimer = setTimeout(() => {
+        if (browser) browser.close().catch(() => {});
+    }, 90000);
+
     try {
         browser = await playwright.chromium.launch({
             headless: true,
@@ -58,36 +63,73 @@ async function extractVideoInfoWithPlaywright(videoUrl) {
             Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
         });
 
-        await page.goto(videoUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        const response = await page.goto(videoUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        const httpStatus = response ? response.status() : 0;
+        const finalUrl = page.url();
 
         const cookies = await context.cookies();
         const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
 
-        let videoTitle = await page.title();
-        videoTitle = videoTitle.replace(/ - Pornhub\.com$/i, '').trim();
+        let videoTitle = (await page.title()).replace(/ - Pornhub\.com$/i, '').trim();
+        const bodyText = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').trim()).catch(() => '');
 
-        if (videoTitle.toLowerCase().includes('page not found')) {
-            const err = new Error('Video not found (404).');
+        if (httpStatus === 404 || httpStatus === 410 || videoTitle.toLowerCase().includes('page not found')) {
+            const err = new Error(`Video not found (HTTP ${httpStatus}) at ${finalUrl}`);
             err.isNotFound = true;
             throw err;
         }
-        if (videoTitle.toLowerCase().includes('maintenance 403')) {
-            throw new Error('Pornhub bot detection triggered (403).');
+        if (httpStatus === 403 || videoTitle.toLowerCase().includes('maintenance 403')) {
+            throw new Error(`Pornhub bot detection triggered (HTTP ${httpStatus}).`);
+        }
+        if (/video has been disabled|video has been removed|video is no longer available|flagged for verification|this video is private|not available in your country/i.test(bodyText)) {
+            const err = new Error(`Video unavailable: ${bodyText.slice(0, 200)}`);
+            err.isNotFound = true;
+            throw err;
         }
 
-        const flashvarsJson = await page.evaluate(() => {
+        const flashvarsResult = await page.evaluate(() => {
             const scripts = Array.from(document.querySelectorAll('script'));
-            const playerScript = scripts.find(s => s.textContent.includes('var flashvars_'));
-            if (!playerScript) return null;
-            const match = playerScript.textContent.match(/var flashvars_\d+ = (\{.*\});/);
-            if (!match || !match[1]) return null;
-            return JSON.parse(match[1]);
+            const playerScript = scripts.find(s => /(?:var\s+)?flashvars_\d+\s*=/.test(s.textContent));
+            if (!playerScript) return { reason: 'no_script', data: null };
+
+            const text = playerScript.textContent;
+            const eqIdx = text.search(/(?:var\s+)?flashvars_\d+\s*=/);
+            const start = text.indexOf('{', eqIdx);
+            if (start === -1) return { reason: 'no_brace', data: null };
+
+            let depth = 0, inStr = false, escape = false, end = -1;
+            for (let i = start; i < text.length; i++) {
+                const ch = text[i];
+                if (inStr) {
+                    if (escape) escape = false;
+                    else if (ch === '\\') escape = true;
+                    else if (ch === '"') inStr = false;
+                } else {
+                    if (ch === '"') inStr = true;
+                    else if (ch === '{') depth++;
+                    else if (ch === '}') {
+                        depth--;
+                        if (depth === 0) { end = i; break; }
+                    }
+                }
+            }
+            if (end === -1) return { reason: 'unclosed_brace', data: null };
+
+            const jsonStr = text.slice(start, end + 1);
+            try {
+                return { reason: 'ok', data: JSON.parse(jsonStr) };
+            } catch (e) {
+                return { reason: 'json_parse_error', error: e.message, data: null };
+            }
         });
+
+        const flashvarsJson = flashvarsResult.data;
 
         if (!flashvarsJson || !flashvarsJson.mediaDefinitions) {
             const isCaptchaVisible = await page.isVisible('iframe[title="Widget containing a Cloudflare security challenge"]');
             if (isCaptchaVisible) throw new Error('Cloudflare CAPTCHA detected.');
-            throw new Error('Could not find video metadata (flashvars).');
+            console.error(`[DEBUG PH] status=${httpStatus} url=${finalUrl} title="${videoTitle}" reason=${flashvarsResult.reason} body="${bodyText.slice(0, 500)}"`);
+            throw new Error(`Could not find video metadata (flashvars: ${flashvarsResult.reason}).`);
         }
 
         const hlsMediaDefinitions = flashvarsJson.mediaDefinitions.filter(m => m.format === 'hls' && m.videoUrl);
@@ -96,6 +138,7 @@ async function extractVideoInfoWithPlaywright(videoUrl) {
         const videoDuration = flashvarsJson.video_duration ? parseInt(flashvarsJson.video_duration, 10) : 0;
         const formats = [];
 
+        const HTTP_CODE_MARKER = '\n__HTTP_CODE__:';
         let curlCommandPrefix = `curl -sS -L -4 --retry 2 --retry-delay 1 --max-time 15`;
         curlCommandPrefix += ` -H 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'`;
         curlCommandPrefix += ` -H 'Referer: ${videoUrl}'`;
@@ -107,12 +150,24 @@ async function extractVideoInfoWithPlaywright(videoUrl) {
         await Promise.all(hlsMediaDefinitions.map(async (media) => {
             try {
                 const masterManifestUrl = media.videoUrl;
-                const { stdout: hlsManifest } = await execPromise(`${curlCommandPrefix} "${masterManifestUrl}"`);
+                const { stdout: rawOut } = await execPromise(`${curlCommandPrefix} -w "${HTTP_CODE_MARKER}%{http_code}" "${masterManifestUrl}"`, { timeout: 30000 });
+                const codeIdx = rawOut.lastIndexOf(HTTP_CODE_MARKER);
+                const hlsManifest = codeIdx !== -1 ? rawOut.slice(0, codeIdx) : rawOut;
+                const statusCode = codeIdx !== -1 ? parseInt(rawOut.slice(codeIdx + HTTP_CODE_MARKER.length).trim(), 10) : 0;
+
+                if (statusCode === 404 || statusCode === 410 || statusCode === 403) {
+                    console.warn(`[PH Manifest] Skipping HTTP ${statusCode}: ${masterManifestUrl}`);
+                    return;
+                }
+                if (!hlsManifest.includes('#EXTM3U')) {
+                    console.warn(`[PH Manifest] Invalid HLS body (HTTP ${statusCode}): ${masterManifestUrl}`);
+                    return;
+                }
 
                 if (!hlsManifest.includes('#EXT-X-STREAM-INF')) {
-                    const qualityMatch = masterManifestUrl.match(/,(\d+),/);
-                    const height = qualityMatch ? qualityMatch[1] : 'unknown';
-                    if (!formats.some(f => f.res === `${height}p`)) {
+                    const qualityMatch = masterManifestUrl.match(/,(\d+),/) || masterManifestUrl.match(/\/(\d+)P_/i);
+                    const height = qualityMatch ? qualityMatch[1] : null;
+                    if (height && !formats.some(f => f.res === `${height}p`)) {
                         formats.push({ res: `${height}p`, url: masterManifestUrl, bitrate: 0 });
                     }
                     return;
@@ -127,11 +182,13 @@ async function extractVideoInfoWithPlaywright(videoUrl) {
                         const bandwidthMatch = infoLine.match(/BANDWIDTH=(\d+)/);
 
                         if (resolutionMatch && bandwidthMatch && urlLine) {
-                            const height = resolutionMatch[2];
+                            const width = parseInt(resolutionMatch[1], 10);
+                            const height = parseInt(resolutionMatch[2], 10);
+                            const labelRes = Math.min(width, height); // ویدیوهای عمودی 720x1280 → 720p
                             const bitrate = parseInt(bandwidthMatch[1], 10);
-                            if (!formats.some(f => f.res === `${height}p`)) {
+                            if (!formats.some(f => f.res === `${labelRes}p`)) {
                                 const streamUrl = urlLine.startsWith('http') ? urlLine : new URL(urlLine, masterManifestUrl).href;
-                                formats.push({ res: `${height}p`, url: streamUrl, bitrate });
+                                formats.push({ res: `${labelRes}p`, url: streamUrl, bitrate });
                             }
                         }
                     }
@@ -150,6 +207,7 @@ async function extractVideoInfoWithPlaywright(videoUrl) {
 
         return { formats, title: videoTitle, duration: videoDuration, cookieHeader, cookies };
     } finally {
+        clearTimeout(killTimer);
         if (browser) await browser.close().catch(() => {});
     }
 }

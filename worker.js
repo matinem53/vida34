@@ -319,7 +319,8 @@ async function processJob(job, workerId, report) {
 
             if (site.downloadEngine !== 'yt-dlp-page') {
                 report(attempt === 1 ? 'extracting' : 'retrying', 0);
-                const extractOpts = { PLAYWRIGHT_USER_DATA_DIR: workerUserDataDir, TEMP_DIR, USER_AGENT, YT_DLP_BIN };
+                // روی سرور دوم، کاربر کیفیت را از قبل انتخاب کرده؛ استعلام حجم همه کیفیت‌ها لازم نیست (فشار و تایم‌اوت زیاد)
+                const extractOpts = { PLAYWRIGHT_USER_DATA_DIR: workerUserDataDir, TEMP_DIR, USER_AGENT, YT_DLP_BIN, skipSizeProbe: true };
                 let refreshed;
                 try {
                     refreshed = await extractQueue.enqueue(async () => {
