@@ -1,0 +1,26 @@
+services:
+  uploader-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: ${API_ID}
+      TELEGRAM_API_HASH: ${API_HASH}
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - tg-uploader-data:/var/lib/telegram-bot-api
+      - shared-tmp:/tmp/pornhub_bot
+
+  worker:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - uploader-bot-api
+    env_file:
+      - .env
+    # (روش معکوس) نیازی به باز کردن پورت نیست
+    volumes:
+      - shared-tmp:/tmp/pornhub_bot
+
+volumes:
+  tg-uploader-data:
+  shared-tmp:
